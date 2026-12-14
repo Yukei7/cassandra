@@ -944,14 +944,15 @@ public class StreamSession
         if (perTableIdIncomingBytes.isEmpty() || newStreamTotal == 0)
             return true;
 
-        return checkDiskSpace(perTableIdIncomingBytes, planId, Directories::getFileStore) &&
+        return checkDiskSpace(perTableIdIncomingBytes, planId, Directories::getFileStore, ColumnFamilyStore::getIfExists) &&
                checkPendingCompactions(perTableIdIncomingBytes, perTableIdIncomingFiles, planId, remoteAddress, isForIncremental, newStreamTotal);
     }
 
     @VisibleForTesting
     static boolean checkDiskSpace(Map<TableId, Long> perTableIdIncomingBytes,
                                   TimeUUID planId,
-                                  Function<File, FileStore> fileStoreMapper)
+                                  Function<File, FileStore> fileStoreMapper,
+                                  Function<TableId, ColumnFamilyStore> cfsLookup)
     {
         Map<FileStore, Long> newStreamBytesToWritePerFileStore = new HashMap<>();
         Set<FileStore> allFileStores = new HashSet<>();
@@ -959,7 +960,7 @@ public class StreamSession
         // file stores for the table.
         for (Map.Entry<TableId, Long> entry : perTableIdIncomingBytes.entrySet())
         {
-            ColumnFamilyStore cfs = ColumnFamilyStore.getIfExists(entry.getKey());
+            ColumnFamilyStore cfs = cfsLookup.apply(entry.getKey());
             if (cfs == null || perTableIdIncomingBytes.get(entry.getKey()) == 0)
                 continue;
 
@@ -990,7 +991,7 @@ public class StreamSession
                          planId,
                          newStreamBytesToWritePerFileStore,
                          perTableIdIncomingBytes.keySet().stream()
-                                                .map(ColumnFamilyStore::getIfExists).filter(Objects::nonNull)
+                                                .map(cfsLookup).filter(Objects::nonNull)
                                                 .map(cfs -> cfs.getKeyspaceName() + '.' + cfs.name)
                                                 .collect(Collectors.joining(",")),
                          totalStreamRemaining,
