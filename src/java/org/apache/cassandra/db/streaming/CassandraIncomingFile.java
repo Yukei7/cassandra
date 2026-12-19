@@ -25,6 +25,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import org.apache.cassandra.db.ColumnFamilyStore;
+import org.apache.cassandra.db.streaming.CassandraStreamHeader.CassandraStreamHeaderSerializer;
 import org.apache.cassandra.io.sstable.SSTableMultiWriter;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.schema.TableId;
@@ -65,7 +66,7 @@ public class CassandraIncomingFile implements IncomingStream
     @Override
     public synchronized void read(DataInputPlus in, int version) throws Throwable
     {
-        CassandraStreamHeader streamHeader = CassandraStreamHeader.serializer.deserialize(in, version);
+        CassandraStreamHeader.Incoming streamHeader = CassandraStreamHeaderSerializer.deserializeIncoming(in, version);
         logger.debug("Incoming stream entireSSTable={} components={}", streamHeader.isEntireSSTable, streamHeader.componentManifest);
         session.countStreamedIn(streamHeader.isEntireSSTable);
 
@@ -75,12 +76,12 @@ public class CassandraIncomingFile implements IncomingStream
             reader = new CassandraEntireSSTableStreamReader(header, streamHeader, session);
             numFiles = streamHeader.componentManifest.components().size();
         }
-        else if (streamHeader.isCompressed())
+        else if (streamHeader.compression != null)
             reader = new CassandraCompressedStreamReader(header, streamHeader, session);
         else
             reader = new CassandraStreamReader(header, streamHeader, session);
 
-        size = streamHeader.size();
+        size = streamHeader.calculateSize();
         sstable = reader.read(in);
     }
 

@@ -198,6 +198,19 @@ public abstract class CompressionInfo
         };
     }
 
+    IncomingCompressionInfo forInput()
+    {
+        int[] lengths = new int[chunkCount()];
+        long size = 0;
+        ChunkCursor cursor = chunkCursor();
+        for (int i = 0; cursor.advance(); i++)
+        {
+            lengths[i] = cursor.length();
+            size += (long) lengths[i] + Integer.BYTES;
+        }
+        return new IncomingCompressionInfo(lengths, parameters(), size);
+    }
+
     static class CompressionInfoSerializer implements IVersionedSerializer<CompressionInfo>
     {
         public void serialize(CompressionInfo info, DataOutputPlus out, int version) throws IOException

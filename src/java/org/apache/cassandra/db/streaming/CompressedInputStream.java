@@ -20,14 +20,11 @@ package org.apache.cassandra.db.streaming;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.Iterator;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.DoubleSupplier;
 
-import com.google.common.collect.Iterators;
 import com.google.common.primitives.Ints;
 
-import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.FileUtils;
@@ -55,7 +52,8 @@ public class CompressedInputStream extends RebufferingInputStream implements Aut
 
     private final DataInputPlus input;
 
-    private final Iterator<CompressionMetadata.Chunk> compressedChunks;
+    private final int[] chunkLengths;
+    private int nextChunk;
     private final CompressionParams compressionParams;
 
     private final ChecksumType checksumType;
@@ -75,15 +73,21 @@ public class CompressedInputStream extends RebufferingInputStream implements Aut
                                  ChecksumType checksumType,
                                  DoubleSupplier validateChecksumChance)
     {
-        super(ByteBuffer.allocateDirect(compressionInfo.parameters().chunkLength()));
+        this(input, compressionInfo.forInput(), checksumType, validateChecksumChance);
+    }
+
+    CompressedInputStream(DataInputPlus input, IncomingCompressionInfo compressionInfo, ChecksumType checksumType,
+                          DoubleSupplier validateChecksumChance)
+    {
+        super(ByteBuffer.allocateDirect(compressionInfo.parameters.chunkLength()));
         buffer.limit(0);
 
         this.input = input;
         this.checksumType = checksumType;
         this.validateChecksumChance = validateChecksumChance;
 
-        compressionParams = compressionInfo.parameters();
-        compressedChunks = Iterators.forArray(compressionInfo.chunks());
+        compressionParams = compressionInfo.parameters;
+        chunkLengths = compressionInfo.lengths;
         compressedChunk = ByteBuffer.allocateDirect(compressionParams.chunkLength());
     }
 
@@ -129,11 +133,11 @@ public class CompressedInputStream extends RebufferingInputStream implements Aut
      */
     private void loadNextChunk() throws IOException
     {
-        if (!compressedChunks.hasNext())
+        if (nextChunk >= chunkLengths.length)
             throw new EOFException();
 
-        int chunkLength = compressedChunks.next().length;
-        chunkBytesRead += (chunkLength + 4); // chunk length + checksum or CRC length
+        int chunkLength = chunkLengths[nextChunk++];
+        chunkBytesRead += (long) chunkLength + Integer.BYTES; // chunk length + checksum or CRC length
 
         /*
          * uncompress if the buffer size is less than the max chunk size; else, if the buffer size is greater than

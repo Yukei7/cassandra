@@ -91,6 +91,11 @@ public class CassandraStreamReader implements IStreamReader
 
     public CassandraStreamReader(StreamMessageHeader header, CassandraStreamHeader streamHeader, StreamSession session)
     {
+        this(header, (StreamHeaderFields) streamHeader, session);
+    }
+
+    CassandraStreamReader(StreamMessageHeader header, StreamHeaderFields streamHeader, StreamSession session)
+    {
         if (session.getPendingRepair() != null)
         {
             // we should only ever be streaming pending repair

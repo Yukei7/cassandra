@@ -56,6 +56,7 @@ import org.apache.cassandra.serializers.SerializationUtils;
 import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 import static org.mockito.Mockito.never;
@@ -130,6 +131,40 @@ public class CassandraStreamHeaderTest
         assertLegacyChunkHeader(CompressionInfo.newInstance(new Chunk[0], CompressionParams.DEFAULT));
     }
 
+    @Test
+    public void fragmentedHeaderPreservesOffsetsAndLongTotal() throws IOException
+    {
+        Chunk[] chunks = new Chunk[2048];
+        int length = 1 << 20;
+        for (int i = 0; i < chunks.length; i++)
+            chunks[i] = new Chunk((1L << 33) + 2L * i * length, length);
+
+        CompressionInfo info = CompressionInfo.newInstance(chunks, CompressionParams.lz4(length));
+        assertEquals((long) chunks.length * (length + Integer.BYTES), info.getTotalSize());
+        assertLegacyChunkHeader(info, chunks);
+    }
+
+    @Test
+    public void chunkOffsetsRoundTripWithGapsAtDifferentPositions() throws IOException
+    {
+        // Exercise a nonzero first offset, variable lengths, and a gap at every possible
+        // position (including no gap). Later chunks can be adjacent again.
+        for (int firstGap = 1; firstGap <= 9; firstGap++)
+        {
+            Chunk[] chunks = new Chunk[9];
+            long offset = 1L << 34;
+            for (int i = 0; i < chunks.length; i++)
+            {
+                if (i == firstGap || i == firstGap + 2)
+                    offset += 100;
+                int length = 11 + i;
+                chunks[i] = new Chunk(offset, length);
+                offset += length + Integer.BYTES;
+            }
+            assertLegacyChunkHeader(CompressionInfo.newInstance(chunks, CompressionParams.DEFAULT), chunks);
+        }
+    }
+
     private static void assertLegacyChunkHeader(CompressionInfo info, Chunk... expected) throws IOException
     {
         int version = MessagingService.current_version;
@@ -142,13 +177,56 @@ public class CassandraStreamHeaderTest
             CompressionInfo.serializer.serialize(info, actual, version);
             assertEquals(legacy.buffer(), actual.buffer());
             assertEquals(legacy.getLength(), CompressionInfo.serializer.serializedSize(info, version));
+            // The receive-only reader accepts the same bytes but exposes no source offsets.
+            try (DataInputBuffer in = new DataInputBuffer(legacy.buffer(), false))
+            {
+                IncomingCompressionInfo incoming = IncomingCompressionInfo.deserialize(in, version);
+                assertEquals(expected.length, incoming.lengths.length);
+                for (int i = 0; i < expected.length; i++)
+                    assertEquals(expected[i].length, incoming.lengths[i]);
+                assertEquals(info.parameters(), incoming.parameters);
+                assertEquals(info.getTotalSize(), incoming.totalSize);
+                assertEquals(-1, in.read());
+            }
             try (DataInputBuffer in = new DataInputBuffer(legacy.buffer(), false))
             {
                 CompressionInfo received = CompressionInfo.serializer.deserialize(in, version);
+                assertArrayEquals(expected, received.chunks());
                 actual.clear();
                 CompressionInfo.serializer.serialize(received, actual, version);
                 assertEquals(legacy.buffer(), actual.buffer());
                 assertEquals(info.getTotalSize(), received.getTotalSize());
+            }
+        }
+    }
+
+    @Test
+    public void incomingHeaderReadsLegacyFileModes() throws IOException
+    {
+        for (boolean entire : new boolean[]{ false, true })
+        {
+            for (boolean compressed : new boolean[]{ false, true })
+            {
+                CassandraStreamHeader full = header(entire, compressed);
+                int version = MessagingService.current_version;
+                try (DataOutputBuffer out = new DataOutputBuffer())
+                {
+                    CassandraStreamHeader.serializer.serialize(full, out, version);
+                    out.writeInt(0x12345678); // first bytes after the header
+                    try (DataInputBuffer in = new DataInputBuffer(out.buffer(), false))
+                    {
+                        CassandraStreamHeader.Incoming incoming = CassandraStreamHeaderSerializer.deserializeIncoming(in, version);
+                        assertEquals(full.isEntireSSTable, incoming.isEntireSSTable);
+                        // Legacy senders can supply chunk metadata even when the manifest governs the transfer.
+                        assertEquals(compressed && !entire, incoming.compression != null);
+                        assertEquals(full.tableId, incoming.tableId);
+                        assertEquals(full.sections, incoming.sections);
+                        assertEquals(full.firstKey, incoming.firstKey);
+                        assertEquals(full.componentManifest, incoming.componentManifest);
+                        assertEquals(full.size(), incoming.calculateSize());
+                        assertEquals(0x12345678, in.readInt());
+                    }
+                }
             }
         }
     }

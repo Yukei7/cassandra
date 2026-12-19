@@ -60,10 +60,15 @@ public class CassandraEntireSSTableStreamReader implements IStreamReader
     private final TableId tableId;
     private final StreamSession session;
     private final StreamMessageHeader messageHeader;
-    private final CassandraStreamHeader header;
+    private final StreamHeaderFields header;
     private final int fileSequenceNumber;
 
     public CassandraEntireSSTableStreamReader(StreamMessageHeader messageHeader, CassandraStreamHeader streamHeader, StreamSession session)
+    {
+        this(messageHeader, (StreamHeaderFields) streamHeader, session);
+    }
+
+    CassandraEntireSSTableStreamReader(StreamMessageHeader messageHeader, StreamHeaderFields streamHeader, StreamSession session)
     {
         if (streamHeader.format != SSTableFormat.Type.BIG)
             throw new AssertionError("Unsupported SSTable format " + streamHeader.format);

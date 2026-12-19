@@ -40,12 +40,22 @@ public class CassandraCompressedStreamReader extends CassandraStreamReader
 {
     private static final Logger logger = LoggerFactory.getLogger(CassandraCompressedStreamReader.class);
 
+    /** Full metadata for subclasses using the public full-header constructor. */
     protected final CompressionInfo compressionInfo;
+    private final IncomingCompressionInfo inputCompression;
 
     public CassandraCompressedStreamReader(StreamMessageHeader header, CassandraStreamHeader streamHeader, StreamSession session)
     {
         super(header, streamHeader, session);
         this.compressionInfo = streamHeader.compressionInfo;
+        this.inputCompression = compressionInfo.forInput();
+    }
+
+    CassandraCompressedStreamReader(StreamMessageHeader header, CassandraStreamHeader.Incoming streamHeader, StreamSession session)
+    {
+        super(header, streamHeader, session);
+        this.compressionInfo = null; // incoming file headers never retain source offsets
+        this.inputCompression = streamHeader.compression;
     }
 
     /**
@@ -72,7 +82,7 @@ public class CassandraCompressedStreamReader extends CassandraStreamReader
 
         StreamDeserializer deserializer = null;
         SSTableMultiWriter writer = null;
-        try (CompressedInputStream cis = new CompressedInputStream(inputPlus, compressionInfo, ChecksumType.CRC32, cfs::getCrcCheckChance))
+        try (CompressedInputStream cis = new CompressedInputStream(inputPlus, inputCompression, ChecksumType.CRC32, cfs::getCrcCheckChance))
         {
             TrackedDataInputPlus in = new TrackedDataInputPlus(cis);
             writer = createWriter(cfs, totalSize, repairedAt, pendingRepair, format);
@@ -120,6 +130,6 @@ public class CassandraCompressedStreamReader extends CassandraStreamReader
     @Override
     protected long totalSize()
     {
-        return compressionInfo.getTotalSize();
+        return inputCompression.totalSize;
     }
 }
