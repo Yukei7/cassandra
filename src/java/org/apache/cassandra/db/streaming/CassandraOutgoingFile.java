@@ -78,7 +78,8 @@ public class CassandraOutgoingFile implements OutgoingStream
     {
         boolean keepSSTableLevel = operation == StreamOperation.BOOTSTRAP || operation == StreamOperation.REBUILD;
 
-        CompressionInfo compressionInfo = sstable.compression
+        // Zero copy streaming sends CompressionInfo.db as a component instead.
+        CompressionInfo compressionInfo = sstable.compression && !shouldStreamEntireSSTable
                 ? CompressionInfo.newLazyInstance(sstable.getCompressionMetadata(), sections)
                 : null;
 

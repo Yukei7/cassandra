@@ -47,10 +47,16 @@ import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.SerializationUtils;
+import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.concurrent.Ref;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 public class CassandraStreamHeaderTest
 {
@@ -85,6 +91,25 @@ public class CassandraStreamHeaderTest
         CompactionManager.instance.performMaximal(store, false);
 
         sstable = store.getLiveSSTables().iterator().next();
+    }
+
+    @Test
+    public void zeroCopyStreamingHeaderDoesNotRequestCompressionMetadata()
+    {
+        assertTrue(sstable.compression);
+        List<Range<Token>> ranges = Collections.singletonList(new Range<>(store.getPartitioner().getMinimumToken(), sstable.last.getToken()));
+        SSTableReader reader = spy(sstable);
+        CassandraOutgoingFile file = new CassandraOutgoingFile(StreamOperation.BOOTSTRAP, new Ref<>(reader, null),
+                                                               sstable.getPositionsForRanges(ranges), ranges, sstable.estimatedKeys());
+        try
+        {
+            assertTrue(file.computeShouldStreamEntireSSTables());
+            verify(reader, never()).getCompressionMetadata();
+        }
+        finally
+        {
+            file.finish();
+        }
     }
 
     @Test
