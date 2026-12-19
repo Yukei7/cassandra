@@ -69,16 +69,18 @@ public class CassandraOutgoingFile implements OutgoingStream
         this.header = makeHeader(sstable, operation, sections, estimatedKeys, shouldStreamEntireSSTable, manifest);
     }
 
-    private static CassandraStreamHeader makeHeader(SSTableReader sstable,
-                                                    StreamOperation operation,
-                                                    List<SSTableReader.PartitionPositionBounds> sections,
-                                                    long estimatedKeys,
-                                                    boolean shouldStreamEntireSSTable,
-                                                    ComponentManifest manifest)
+    @VisibleForTesting
+    static CassandraStreamHeader makeHeader(SSTableReader sstable,
+                                            StreamOperation operation,
+                                            List<SSTableReader.PartitionPositionBounds> sections,
+                                            long estimatedKeys,
+                                            boolean shouldStreamEntireSSTable,
+                                            ComponentManifest manifest)
     {
         boolean keepSSTableLevel = operation == StreamOperation.BOOTSTRAP || operation == StreamOperation.REBUILD;
 
-        CompressionInfo compressionInfo = sstable.compression
+        // The entire-file writer sends the compression metadata component itself.
+        CompressionInfo compressionInfo = sstable.compression && !shouldStreamEntireSSTable
                 ? CompressionInfo.newLazyInstance(sstable.getCompressionMetadata(), sections)
                 : null;
 

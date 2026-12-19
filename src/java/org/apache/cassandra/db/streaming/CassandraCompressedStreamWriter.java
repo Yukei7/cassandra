@@ -19,14 +19,11 @@ package org.apache.cassandra.db.streaming;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import org.apache.cassandra.io.compress.CompressionMetadata;
+import org.apache.cassandra.io.compress.CompressionMetadata.CompressedRanges;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.ChannelProxy;
@@ -41,18 +38,12 @@ import org.apache.cassandra.utils.FBUtilities;
 public class CassandraCompressedStreamWriter extends CassandraStreamWriter
 {
     private static final int CHUNK_SIZE = 1 << 16;
-    private static final int CRC_LENGTH = 4;
 
     private static final Logger logger = LoggerFactory.getLogger(CassandraCompressedStreamWriter.class);
-
-    private final CompressionInfo compressionInfo;
-    private final long totalSize;
 
     public CassandraCompressedStreamWriter(SSTableReader sstable, CassandraStreamHeader header, StreamSession session)
     {
         super(sstable, header, session);
-        this.compressionInfo = header.compressionInfo;
-        this.totalSize = header.size();
     }
 
     @Override
@@ -65,17 +56,13 @@ public class CassandraCompressedStreamWriter extends CassandraStreamWriter
         {
             long progress = 0L;
 
-            // we want to send continuous chunks together to minimise reads from disk and network writes
-            List<Section> sections = fuseAdjacentChunks(compressionInfo.chunks());
-
+            CompressedRanges ranges = sstable.getCompressionMetadata().compressedRangesForSections(sections);
             int sectionIdx = 0;
-
-            // stream each of the required sections of the file
             String filename = sstable.descriptor.filenameFor(Component.DATA);
-            for (Section section : sections)
+            while (ranges.advance())
             {
-                // length of the section to stream
-                long length = section.end - section.start;
+                long start = ranges.start();
+                long length = ranges.end() - start;
 
                 logger.debug("[Stream #{}] Writing section {} with length {} to stream.", session.planId(), sectionIdx++, length);
 
@@ -84,7 +71,7 @@ public class CassandraCompressedStreamWriter extends CassandraStreamWriter
                 while (bytesTransferred < length)
                 {
                     int toTransfer = (int) Math.min(CHUNK_SIZE, length - bytesTransferred);
-                    long position = section.start + bytesTransferred;
+                    long position = start + bytesTransferred;
 
                     out.writeToChannel(bufferSupplier -> {
                         ByteBuffer outBuffer = bufferSupplier.get(toTransfer);
@@ -100,58 +87,6 @@ public class CassandraCompressedStreamWriter extends CassandraStreamWriter
             }
             logger.debug("[Stream #{}] Finished streaming file {} to {}, bytesTransferred = {}, totalSize = {}",
                          session.planId(), sstable.getFilename(), session.peer, FBUtilities.prettyPrintMemory(progress), FBUtilities.prettyPrintMemory(totalSize));
-        }
-    }
-
-    @Override
-    protected long totalSize()
-    {
-        return totalSize;
-    }
-
-    // chunks are assumed to be sorted by offset
-    private List<Section> fuseAdjacentChunks(CompressionMetadata.Chunk[] chunks)
-    {
-        if (chunks.length == 0)
-            return Collections.emptyList();
-
-        long start = chunks[0].offset;
-        long end = start + chunks[0].length + CRC_LENGTH;
-
-        List<Section> sections = new ArrayList<>();
-
-        for (int i = 1; i < chunks.length; i++)
-        {
-            CompressionMetadata.Chunk chunk = chunks[i];
-
-            if (chunk.offset == end)
-            {
-                end += (chunk.length + CRC_LENGTH);
-            }
-            else
-            {
-                sections.add(new Section(start, end));
-
-                start = chunk.offset;
-                end = start + chunk.length + CRC_LENGTH;
-            }
-        }
-        sections.add(new Section(start, end));
-
-        return sections;
-    }
-
-    // [start, end) positions in the compressed sstable file that we want to stream;
-    // each section contains 1..n adjacent compressed chunks in it.
-    private static class Section
-    {
-        private final long start;
-        private final long end;
-
-        private Section(long start, long end)
-        {
-            this.start = start;
-            this.end = end;
         }
     }
 }

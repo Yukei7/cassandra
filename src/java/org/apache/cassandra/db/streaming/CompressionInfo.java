@@ -18,7 +18,6 @@
 package org.apache.cassandra.db.streaming;
 
 import java.io.IOException;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
@@ -26,10 +25,11 @@ import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.compress.CompressionMetadata.Chunk;
+import org.apache.cassandra.io.compress.CompressionMetadata.ChunkCursor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
-import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
+import org.apache.cassandra.schema.CompressionParams;
 
 /**
  * Container that carries compression parameters and chunks to decompress data from stream.
@@ -52,6 +52,38 @@ public abstract class CompressionInfo
      */
     public abstract CompressionMetadata.Chunk[] chunks();
 
+    int chunkCount()
+    {
+        return chunks().length;
+    }
+
+    ChunkCursor chunkCursor()
+    {
+        Chunk[] array = chunks();
+        return new ChunkCursor()
+        {
+            private int index = -1;
+
+            @Override
+            public boolean advance()
+            {
+                return ++index < array.length;
+            }
+
+            @Override
+            public long offset()
+            {
+                return array[index].offset;
+            }
+
+            @Override
+            public int length()
+            {
+                return array[index].length;
+            }
+        };
+    }
+
     /**
      * Computes the size of the file to transfer.
      *
@@ -62,7 +94,7 @@ public abstract class CompressionInfo
         long size = 0;
         for (CompressionMetadata.Chunk chunk : chunks())
         {
-            size += chunk.length + 4; // 4 bytes for CRC
+            size += (long) chunk.length + 4; // 4 bytes for CRC
         }
         return size;
     }
@@ -78,14 +110,22 @@ public abstract class CompressionInfo
 
         CompressionInfo that = (CompressionInfo) o;
 
-        return Objects.equals(parameters(), that.parameters())
-               && Arrays.equals(chunks(), that.chunks());
+        if (!Objects.equals(parameters(), that.parameters()) || chunkCount() != that.chunkCount())
+            return false;
+        ChunkCursor left = chunkCursor();
+        ChunkCursor right = that.chunkCursor();
+        while (left.advance())
+        {
+            if (!right.advance() || left.offset() != right.offset() || left.length() != right.length())
+                return false;
+        }
+        return !right.advance();
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(parameters(), chunks());
+        return Objects.hash(parameters(), chunkCount());
     }
 
     /**
@@ -114,35 +154,34 @@ public abstract class CompressionInfo
         };
     }
 
-    /**
-     * Create a {@code CompressionInfo} that will computes the file chunks only upon request.
-     *
-     * <p>The instance returned by that method will only computes the file chunks when the {@code chunks},
-     * {@code equals} or {@code hashcode} methods are called for the first time. This is done to reduce the GC
-     * pressure. See CASSANDRA-10680 for more details</p>.
-     *
-     * @param metadata the compression metadata
-     * @param sections the file sections
-     * @return a {@code CompressionInfo} that will computes the file chunks only upon request.
-     */
+    /** The outgoing file holds the SSTable reference while this view reads its compression metadata. */
     static CompressionInfo newLazyInstance(CompressionMetadata metadata, List<SSTableReader.PartitionPositionBounds> sections)
     {
         if (metadata == null)
-        {
             return null;
-        }
 
         return new CompressionInfo()
         {
-            private volatile Chunk[] chunks;
+            @Override
+            public Chunk[] chunks()
+            {
+                Chunk[] result = new Chunk[chunkCount()];
+                ChunkCursor cursor = chunkCursor();
+                for (int i = 0; cursor.advance(); i++)
+                    result[i] = new Chunk(cursor.offset(), cursor.length());
+                return result;
+            }
 
             @Override
-            public synchronized Chunk[] chunks()
+            int chunkCount()
             {
-                if (chunks == null)
-                    chunks = metadata.getChunksForSections(sections);
+                return metadata.chunkCountForSections(sections);
+            }
 
-                return chunks;
+            @Override
+            ChunkCursor chunkCursor()
+            {
+                return metadata.chunksForSections(sections);
             }
 
             @Override
@@ -154,11 +193,7 @@ public abstract class CompressionInfo
             @Override
             public long getTotalSize()
             {
-                // If the chunks have not been loaded yet we avoid to compute them.
-                if (chunks == null)
-                    return metadata.getTotalSizeForSections(sections);
-
-                return super.getTotalSize();
+                return metadata.getTotalSizeForSections(sections);
             }
         };
     }
@@ -173,11 +208,13 @@ public abstract class CompressionInfo
                 return;
             }
 
-            Chunk[] chunks = info.chunks();
-            int chunkCount = chunks.length;
-            out.writeInt(chunkCount);
-            for (int i = 0; i < chunkCount; i++)
-                CompressionMetadata.Chunk.serializer.serialize(chunks[i], out, version);
+            out.writeInt(info.chunkCount());
+            ChunkCursor chunks = info.chunkCursor();
+            while (chunks.advance())
+            {
+                out.writeLong(chunks.offset());
+                out.writeInt(chunks.length());
+            }
             // compression params
             CompressionParams.serializer.serialize(info.parameters(), out, version);
         }
@@ -203,15 +240,8 @@ public abstract class CompressionInfo
             if (info == null)
                 return TypeSizes.sizeof(-1);
 
-            // chunks
-            Chunk[] chunks = info.chunks();
-            int chunkCount = chunks.length;
-            long size = TypeSizes.sizeof(chunkCount);
-            for (int i = 0; i < chunkCount; i++)
-                size += CompressionMetadata.Chunk.serializer.serializedSize(chunks[i], version);
-            // compression params
-            size += CompressionParams.serializer.serializedSize(info.parameters(), version);
-            return size;
+            return TypeSizes.INT_SIZE + (long) info.chunkCount() * (TypeSizes.LONG_SIZE + TypeSizes.INT_SIZE)
+                   + CompressionParams.serializer.serializedSize(info.parameters(), version);
         }
     }
 }

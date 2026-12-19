@@ -18,6 +18,7 @@
 package org.apache.cassandra.db.streaming;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -38,19 +39,28 @@ import org.apache.cassandra.db.streaming.CassandraStreamHeader.CassandraStreamHe
 import org.apache.cassandra.dht.Murmur3Partitioner;
 import org.apache.cassandra.dht.Range;
 import org.apache.cassandra.dht.Token;
+import org.apache.cassandra.io.compress.CompressionMetadata;
+import org.apache.cassandra.io.compress.CompressionMetadata.Chunk;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.format.SSTableFormat;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.sstable.format.big.BigFormat;
+import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus;
+import org.apache.cassandra.io.util.DataOutputBuffer;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.SerializationUtils;
+import org.apache.cassandra.streaming.StreamOperation;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.spy;
+import static org.mockito.Mockito.verify;
 
 public class CassandraStreamHeaderTest
 {
@@ -88,6 +98,62 @@ public class CassandraStreamHeaderTest
     }
 
     @Test
+    public void entireCompressedFileOmitsChunkHeader()
+    {
+        CassandraStreamHeader header = CassandraOutgoingFile.makeHeader(sstable, StreamOperation.BOOTSTRAP,
+                Collections.singletonList(new SSTableReader.PartitionPositionBounds(0, sstable.uncompressedLength())),
+                sstable.estimatedKeys(), true, ComponentManifest.create(sstable.descriptor));
+        assertNull(header.compressionInfo);
+        assertEquals(header.componentManifest.totalSize(), header.size());
+        SerializationUtils.assertSerializationCycle(header, CassandraStreamHeader.serializer);
+    }
+
+    @Test
+    public void partialHeaderDoesNotMaterializeChunks() throws IOException
+    {
+        CompressionMetadata metadata = spy(sstable.getCompressionMetadata());
+        // Two disjoint sections in the same chunk must send that chunk only once.
+        List<SSTableReader.PartitionPositionBounds> sections = Arrays.asList(new SSTableReader.PartitionPositionBounds(0, 1),
+                                                                            new SSTableReader.PartitionPositionBounds(2, 3));
+        CompressionInfo info = CompressionInfo.newLazyInstance(metadata, sections);
+        Chunk chunk = metadata.chunkFor(0);
+        assertEquals(chunk.length + 4L, info.getTotalSize());
+        assertLegacyChunkHeader(info, chunk);
+        verify(metadata, never()).getChunksForSections(sections);
+    }
+
+    @Test
+    public void sparseLegacyChunkHeaderRoundTrips() throws IOException
+    {
+        Chunk[] chunks = { new Chunk(99, 10), new Chunk(113, 20), new Chunk(1L << 34, 8), new Chunk(1L << 40, 16) };
+        assertLegacyChunkHeader(CompressionInfo.newInstance(chunks, CompressionParams.DEFAULT), chunks);
+        assertLegacyChunkHeader(CompressionInfo.newInstance(new Chunk[0], CompressionParams.DEFAULT));
+    }
+
+    private static void assertLegacyChunkHeader(CompressionInfo info, Chunk... expected) throws IOException
+    {
+        int version = MessagingService.current_version;
+        try (DataOutputBuffer legacy = new DataOutputBuffer(); DataOutputBuffer actual = new DataOutputBuffer())
+        {
+            legacy.writeInt(expected.length);
+            for (Chunk chunk : expected)
+                Chunk.serializer.serialize(chunk, legacy, version);
+            CompressionParams.serializer.serialize(info.parameters(), legacy, version);
+            CompressionInfo.serializer.serialize(info, actual, version);
+            assertEquals(legacy.buffer(), actual.buffer());
+            assertEquals(legacy.getLength(), CompressionInfo.serializer.serializedSize(info, version));
+            try (DataInputBuffer in = new DataInputBuffer(legacy.buffer(), false))
+            {
+                CompressionInfo received = CompressionInfo.serializer.deserialize(in, version);
+                actual.clear();
+                CompressionInfo.serializer.serialize(received, actual, version);
+                assertEquals(legacy.buffer(), actual.buffer());
+                assertEquals(info.getTotalSize(), received.getTotalSize());
+            }
+        }
+    }
+
+    @Test
     public void transferedSizeWithCompressionTest()
     {
         // compression info is lazily initialized to reduce GC, compute size based on compressionMetadata
@@ -105,7 +171,7 @@ public class CassandraStreamHeaderTest
     @Test
     public void transferedSizeWithZeroCopyStreamingTest()
     {
-        // verify all component on-disk length is used for ZCS
+        // Older senders include compression info even for entire files; it must not affect the transfer size.
         CassandraStreamHeader header = header(true, true);
         long transferedSize = header.size();
         assertEquals(ComponentManifest.create(sstable.descriptor).totalSize(), transferedSize);

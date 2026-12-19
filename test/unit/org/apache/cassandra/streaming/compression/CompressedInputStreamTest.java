@@ -37,6 +37,7 @@ import org.apache.cassandra.io.compress.CompressedSequentialWriter;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputPlus.DataInputStreamPlus;
+import org.apache.cassandra.io.util.Memory;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.SequentialWriterOption;
 import org.apache.cassandra.schema.CompressionParams;
@@ -45,10 +46,17 @@ import org.apache.cassandra.io.sstable.Descriptor;
 import org.apache.cassandra.io.sstable.metadata.MetadataCollector;
 import org.apache.cassandra.db.streaming.CompressedInputStream;
 import org.apache.cassandra.db.streaming.CompressionInfo;
+import org.apache.cassandra.serializers.SerializationUtils;
 import org.apache.cassandra.utils.ChecksumType;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoMoreInteractions;
+import static org.mockito.Mockito.when;
 
 /**
  */
@@ -110,6 +118,37 @@ public class CompressedInputStreamTest
         testCompressedReadWith(new long[]{1L, 122L, 123L, 124L, 456L}, false, true, 3);
     }
 
+    @Test
+    public void payloadReadsOnlyRunEndpoints()
+    {
+        // Six 32-byte logical chunks; the final chunk is short. Interior offsets must not be read.
+        Memory offsets = mock(Memory.class);
+        when(offsets.getLong(0)).thenReturn(0L);
+        when(offsets.getLong(3 * Long.BYTES)).thenReturn(59L);
+        when(offsets.getLong(5 * Long.BYTES)).thenReturn(100L);
+        CompressionMetadata metadata = new CompressionMetadata("test", CompressionParams.snappy(32), offsets,
+                                                               6 * Long.BYTES, 168, 109);
+        List<SSTableReader.PartitionPositionBounds> sections = Arrays.asList(
+                new SSTableReader.PartitionPositionBounds(1, 30),
+                new SSTableReader.PartitionPositionBounds(31, 64),   // shares chunk 0
+                new SSTableReader.PartitionPositionBounds(67, 96),   // adjacent on disk
+                new SSTableReader.PartitionPositionBounds(115, 115), // empty: skip chunk 3
+                new SSTableReader.PartitionPositionBounds(162, 168));
+        CompressionMetadata.CompressedRanges ranges = metadata.compressedRangesForSections(sections);
+        assertTrue(ranges.advance());
+        assertEquals(0L, ranges.start());
+        assertEquals(59L, ranges.end());
+        assertTrue(ranges.advance());
+        assertEquals(100L, ranges.start());
+        assertEquals(109L, ranges.end());
+        assertFalse(ranges.advance());
+        assertFalse(metadata.compressedRangesForSections(Collections.emptyList()).advance());
+        verify(offsets).getLong(0);
+        verify(offsets).getLong(3 * Long.BYTES);
+        verify(offsets).getLong(5 * Long.BYTES);
+        verifyNoMoreInteractions(offsets);
+    }
+
     /**
      * @param valuesToCheck array of longs of range(0-999)
      * @throws Exception
@@ -147,26 +186,39 @@ public class CompressedInputStreamTest
             sections.add(new SSTableReader.PartitionPositionBounds(position, position + 8));
         }
         CompressionMetadata.Chunk[] chunks = comp.getChunksForSections(sections);
+        CompressionMetadata.ChunkCursor cursor = comp.chunksForSections(sections);
+        assertEquals(chunks.length, comp.chunkCountForSections(sections));
+        for (CompressionMetadata.Chunk chunk : chunks)
+        {
+            assertTrue(cursor.advance());
+            assertEquals(chunk.offset, cursor.offset());
+            assertEquals(chunk.length, cursor.length());
+        }
+        assertFalse(cursor.advance());
         long totalSize = comp.getTotalSizeForSections(sections);
         long expectedSize = 0;
         for (CompressionMetadata.Chunk c : chunks)
             expectedSize += c.length + 4;
         assertEquals(expectedSize, totalSize);
 
-        // buffer up only relevant parts of file
-        int size = 0;
-        for (CompressionMetadata.Chunk c : chunks)
-            size += (c.length + 4); // 4bytes CRC
-        byte[] toRead = new byte[size];
-
+        // Read the same physical ranges as the outgoing writer; the chunk header is independent.
+        byte[] toRead = new byte[Math.toIntExact(expectedSize)];
         try (RandomAccessReader f = RandomAccessReader.open(tmp))
         {
             int pos = 0;
-            for (CompressionMetadata.Chunk c : chunks)
+            CompressionMetadata.CompressedRanges ranges = comp.compressedRangesForSections(sections);
+            while (ranges.advance())
             {
-                f.seek(c.offset);
-                pos += f.read(toRead, pos, c.length + 4);
+                int bytes = Math.toIntExact(ranges.end() - ranges.start());
+                f.seek(ranges.start());
+                f.readFully(toRead, pos, bytes);
+                pos += bytes;
             }
+            assertEquals(toRead.length, pos);
+        }
+        finally
+        {
+            comp.close();
         }
 
         if (testTruncate)
@@ -177,7 +229,7 @@ public class CompressedInputStreamTest
         }
 
         // read buffer using CompressedInputStream
-        CompressionInfo info = CompressionInfo.newInstance(chunks, param);
+        CompressionInfo info = SerializationUtils.cycleSerialization(CompressionInfo.newInstance(chunks, param), CompressionInfo.serializer);
 
         if (testException)
         {

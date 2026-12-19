@@ -27,6 +27,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.SortedSet;
 import java.util.TreeSet;
@@ -251,37 +252,136 @@ public class CompressionMetadata
         return new Chunk(chunkOffset, (int) (nextChunkOffset - chunkOffset - 4)); // "4" bytes reserved for checksum
     }
 
-    /**
-     * @param sections Collection of sections in uncompressed file. Should not contain sections that overlap each other.
-     * @return Total chunk size in bytes for given sections including checksum.
-     */
+    private long chunkOffset(long index)
+    {
+        long position = index * Long.BYTES;
+        return position == chunkOffsetsSize ? compressedFileLength : chunkOffsets.getLong(position);
+    }
+
+    /** Iterates maximal on-disk byte ranges (including checksums) for sorted sections. Keep the metadata open. */
+    public CompressedRanges compressedRangesForSections(Collection<SSTableReader.PartitionPositionBounds> sections)
+    {
+        return new CompressedRanges(sections);
+    }
+
+    public final class CompressedRanges
+    {
+        private final Iterator<SSTableReader.PartitionPositionBounds> sections;
+        private final int chunkLength = chunkLength();
+        private long startIndex, endIndex; // current run, exclusive end
+        private long nextStart, nextEnd;   // lookahead, or an empty range if exhausted
+
+        private CompressedRanges(Collection<SSTableReader.PartitionPositionBounds> sections)
+        {
+            this.sections = sections.iterator();
+            readNext();
+        }
+
+        private void readNext()
+        {
+            while (sections.hasNext())
+            {
+                SSTableReader.PartitionPositionBounds section = sections.next();
+                if (section.lowerPosition == section.upperPosition)
+                    continue;
+                nextStart = section.lowerPosition / chunkLength;
+                nextEnd = 1 + (section.upperPosition - 1) / chunkLength;
+                return;
+            }
+            nextEnd = nextStart;
+        }
+
+        public boolean advance()
+        {
+            if (nextStart == nextEnd)
+                return false;
+            startIndex = nextStart;
+            endIndex = nextEnd;
+            readNext();
+            while (nextStart < nextEnd && nextStart <= endIndex)
+            {
+                endIndex = Math.max(endIndex, nextEnd);
+                readNext();
+            }
+            return true;
+        }
+
+        public long start()
+        {
+            return chunkOffset(startIndex);
+        }
+
+        public long end()
+        {
+            return chunkOffset(endIndex);
+        }
+    }
+
+    /** Total compressed bytes (including checksums) for sections in ascending file order. */
     public long getTotalSizeForSections(Collection<SSTableReader.PartitionPositionBounds> sections)
     {
         long size = 0;
-        long lastOffset = -1;
-        for (SSTableReader.PartitionPositionBounds section : sections)
-        {
-            int startIndex = (int) (section.lowerPosition / parameters.chunkLength());
-
-            int endIndex = (int) (section.upperPosition / parameters.chunkLength());
-            if (section.upperPosition % parameters.chunkLength() == 0)
-                endIndex--;
-
-            for (int i = startIndex; i <= endIndex; i++)
-            {
-                long offset = i * 8L;
-                long chunkOffset = chunkOffsets.getLong(offset);
-                if (chunkOffset > lastOffset)
-                {
-                    lastOffset = chunkOffset;
-                    long nextChunkOffset = offset + 8 == chunkOffsetsSize
-                                                   ? compressedFileLength
-                                                   : chunkOffsets.getLong(offset + 8);
-                    size += (nextChunkOffset - chunkOffset);
-                }
-            }
-        }
+        CompressedRanges ranges = compressedRangesForSections(sections);
+        while (ranges.advance())
+            size += ranges.end() - ranges.start();
         return size;
+    }
+
+    /** Number of distinct chunks covered by sections in ascending file order. */
+    public int chunkCountForSections(Collection<SSTableReader.PartitionPositionBounds> sections)
+    {
+        long count = 0;
+        CompressedRanges ranges = compressedRangesForSections(sections);
+        while (ranges.advance())
+            count += ranges.endIndex - ranges.startIndex;
+        return Math.toIntExact(count);
+    }
+
+    /** Reads chunks from the off-heap offsets for sections in ascending file order. The metadata must stay open. */
+    public ChunkCursor chunksForSections(Collection<SSTableReader.PartitionPositionBounds> sections)
+    {
+        return new ChunkCursor()
+        {
+            private final CompressedRanges ranges = compressedRangesForSections(sections);
+            private long index;
+            private long offset;
+            private long nextOffset;
+
+            @Override
+            public boolean advance()
+            {
+                if (index == ranges.endIndex)
+                {
+                    if (!ranges.advance())
+                        return false;
+                    index = ranges.startIndex;
+                    nextOffset = chunkOffset(index);
+                }
+                offset = nextOffset;
+                nextOffset = chunkOffset(++index);
+                return true;
+            }
+
+            @Override
+            public long offset()
+            {
+                return offset;
+            }
+
+            @Override
+            public int length()
+            {
+                return (int) (nextOffset - offset - Integer.BYTES);
+            }
+        };
+    }
+
+    /** Forward-only cursor; offset and length (excluding the checksum) are valid after a successful advance. */
+    public interface ChunkCursor
+    {
+        boolean advance();
+        long offset();
+        int length();
     }
 
     /**
