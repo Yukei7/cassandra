@@ -91,10 +91,13 @@ public class CassandraStreamReader implements IStreamReader
 
     public CassandraStreamReader(StreamMessageHeader header, CassandraStreamHeader streamHeader, StreamSession session)
     {
-        this(header, (StreamHeaderFields) streamHeader, session);
+        this(header, session, streamHeader.estimatedKeys, streamHeader.sections, streamHeader.version,
+             streamHeader.format, streamHeader.sstableLevel, streamHeader.serializationHeader);
     }
 
-    CassandraStreamReader(StreamMessageHeader header, StreamHeaderFields streamHeader, StreamSession session)
+    CassandraStreamReader(StreamMessageHeader header, StreamSession session, long estimatedKeys,
+                          Collection<SSTableReader.PartitionPositionBounds> sections, Version version,
+                          SSTableFormat.Type format, int level, SerializationHeader.Component serializationHeader)
     {
         if (session.getPendingRepair() != null)
         {
@@ -104,14 +107,14 @@ public class CassandraStreamReader implements IStreamReader
         }
         this.session = session;
         this.tableId = header.tableId;
-        this.estimatedKeys = streamHeader.estimatedKeys;
-        this.sections = streamHeader.sections;
-        this.inputVersion = streamHeader.version;
+        this.estimatedKeys = estimatedKeys;
+        this.sections = sections;
+        this.inputVersion = version;
         this.repairedAt = header.repairedAt;
         this.pendingRepair = header.pendingRepair;
-        this.format = streamHeader.format;
-        this.sstableLevel = streamHeader.sstableLevel;
-        this.header = streamHeader.serializationHeader;
+        this.format = format;
+        this.sstableLevel = level;
+        this.header = serializationHeader;
         this.fileSeqNum = header.sequenceNumber;
     }
 

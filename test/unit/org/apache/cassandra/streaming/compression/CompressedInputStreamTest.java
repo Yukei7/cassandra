@@ -36,10 +36,13 @@ import org.apache.cassandra.db.marshal.BytesType;
 import org.apache.cassandra.io.compress.CompressedSequentialWriter;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
+import org.apache.cassandra.io.util.DataInputBuffer;
 import org.apache.cassandra.io.util.DataInputPlus.DataInputStreamPlus;
+import org.apache.cassandra.io.util.DataOutputBuffer;
 import org.apache.cassandra.io.util.Memory;
 import org.apache.cassandra.io.util.RandomAccessReader;
 import org.apache.cassandra.io.util.SequentialWriterOption;
+import org.apache.cassandra.net.MessagingService;
 import org.apache.cassandra.schema.CompressionParams;
 import org.apache.cassandra.io.sstable.Component;
 import org.apache.cassandra.io.sstable.Descriptor;
@@ -186,15 +189,20 @@ public class CompressedInputStreamTest
             sections.add(new SSTableReader.PartitionPositionBounds(position, position + 8));
         }
         CompressionMetadata.Chunk[] chunks = comp.getChunksForSections(sections);
-        CompressionMetadata.ChunkCursor cursor = comp.chunksForSections(sections);
         assertEquals(chunks.length, comp.chunkCountForSections(sections));
-        for (CompressionMetadata.Chunk chunk : chunks)
+        try (DataOutputBuffer out = new DataOutputBuffer())
         {
-            assertTrue(cursor.advance());
-            assertEquals(chunk.offset, cursor.offset());
-            assertEquals(chunk.length, cursor.length());
+            comp.writeChunksForSections(sections, out, MessagingService.current_version);
+            try (DataInputBuffer in = new DataInputBuffer(out.buffer(), false))
+            {
+                for (CompressionMetadata.Chunk chunk : chunks)
+                {
+                    assertEquals(chunk.offset, in.readLong());
+                    assertEquals(chunk.length, in.readInt());
+                }
+                assertEquals(-1, in.read());
+            }
         }
-        assertFalse(cursor.advance());
         long totalSize = comp.getTotalSizeForSections(sections);
         long expectedSize = 0;
         for (CompressionMetadata.Chunk c : chunks)

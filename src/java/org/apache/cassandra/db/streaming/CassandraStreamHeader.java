@@ -38,21 +38,49 @@ import org.apache.cassandra.io.sstable.format.Version;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
 import org.apache.cassandra.schema.TableId;
+import org.apache.cassandra.streaming.StreamSession;
+import org.apache.cassandra.streaming.messages.StreamMessageHeader;
 import org.apache.cassandra.utils.ByteBufferUtil;
 
 import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Preconditions.checkState;
 
-public class CassandraStreamHeader extends StreamHeaderFields
+public class CassandraStreamHeader
 {
+    /** SSTable version */
+    public final Version version;
+
+    /** SSTable format **/
+    public final SSTableFormat.Type format;
+    public final long estimatedKeys;
+    public final List<SSTableReader.PartitionPositionBounds> sections;
     public final CompressionInfo compressionInfo;
+    public final int sstableLevel;
+    public final SerializationHeader.Component serializationHeader;
+
+    /* flag indicating whether this is a partial or entire sstable transfer */
+    public final boolean isEntireSSTable;
+    /* first token of the sstable required for faster streaming */
+    public final DecoratedKey firstKey;
+    public final TableId tableId;
+    public final ComponentManifest componentManifest;
 
     /* cached size value */
     private final long size;
 
     private CassandraStreamHeader(Builder builder)
     {
-        super(builder);
+        version = builder.version;
+        format = builder.format;
+        estimatedKeys = builder.estimatedKeys;
+        sections = builder.sections;
         compressionInfo = builder.compressionInfo;
+        sstableLevel = builder.sstableLevel;
+        serializationHeader = builder.serializationHeader;
+        tableId = builder.tableId;
+        isEntireSSTable = builder.isEntireSSTable;
+        componentManifest = builder.componentManifest;
+        firstKey = builder.firstKey;
         size = calculateSize();
     }
 
@@ -74,26 +102,44 @@ public class CassandraStreamHeader extends StreamHeaderFields
         return size;
     }
 
-    @Override
-    long compressedSize()
+    @VisibleForTesting
+    public long calculateSize()
     {
-        return compressionInfo == null ? -1 : compressionInfo.getTotalSize();
+        if (isEntireSSTable)
+            return componentManifest.totalSize();
+
+        if (compressionInfo != null)
+            return compressionInfo.getTotalSize();
+
+        long transferSize = 0;
+        for (SSTableReader.PartitionPositionBounds section : sections)
+            transferSize += section.upperPosition - section.lowerPosition;
+        return transferSize;
     }
 
-    static final class Incoming extends StreamHeaderFields
+    /** A validated read-only projection, not a header that the full serializer can write. */
+    static final class Incoming
     {
+        private final Builder fields;
         final IncomingCompressionInfo compression;
 
-        Incoming(Builder builder, IncomingCompressionInfo compression)
+        private Incoming(Builder fields, IncomingCompressionInfo compression)
         {
-            super(builder);
-            this.compression = compression;
+            fields.validate();
+            this.fields = fields;
+            // Legacy senders include chunk metadata before the whole-file flag; the manifest supersedes it.
+            this.compression = fields.isEntireSSTable ? null : compression;
         }
 
-        @Override
-        long compressedSize()
+        CassandraStreamHeader fileHeader()
         {
-            return compression == null ? -1 : compression.totalSize;
+            checkState(compression == null, "Partial compressed file headers do not retain source offsets");
+            return new CassandraStreamHeader(fields);
+        }
+
+        CassandraCompressedStreamReader compressedReader(StreamMessageHeader message, StreamSession session)
+        {
+            return new CassandraCompressedStreamReader(message, fields, session, checkNotNull(compression));
         }
     }
 
@@ -186,8 +232,7 @@ public class CassandraStreamHeader extends StreamHeaderFields
             Builder fields = readPrefix(in);
             IncomingCompressionInfo compression = IncomingCompressionInfo.deserialize(in, version);
             readSuffix(in, version, fields, CassandraStreamHeaderSerializer::partitionerFor);
-            // Older senders include chunk metadata before the whole-file flag. Consume it, but don't retain it.
-            return new Incoming(fields, fields.isEntireSSTable ? null : compression);
+            return new Incoming(fields, compression);
         }
 
         @VisibleForTesting
@@ -278,10 +323,10 @@ public class CassandraStreamHeader extends StreamHeaderFields
         private CompressionInfo compressionInfo;
         int sstableLevel;
         SerializationHeader.Component serializationHeader;
-        ComponentManifest componentManifest;
-        boolean isEntireSSTable;
-        DecoratedKey firstKey;
-        TableId tableId;
+        private ComponentManifest componentManifest;
+        private boolean isEntireSSTable;
+        private DecoratedKey firstKey;
+        private TableId tableId;
 
         public Builder withSSTableFormat(SSTableFormat.Type format)
         {
@@ -349,7 +394,7 @@ public class CassandraStreamHeader extends StreamHeaderFields
             return this;
         }
 
-        void validate()
+        private void validate()
         {
             checkNotNull(version);
             checkNotNull(format);
@@ -366,6 +411,7 @@ public class CassandraStreamHeader extends StreamHeaderFields
 
         public CassandraStreamHeader build()
         {
+            validate();
             return new CassandraStreamHeader(this);
         }
     }

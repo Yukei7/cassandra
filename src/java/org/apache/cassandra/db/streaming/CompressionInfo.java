@@ -18,6 +18,7 @@
 package org.apache.cassandra.db.streaming;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 
@@ -25,7 +26,6 @@ import org.apache.cassandra.db.TypeSizes;
 import org.apache.cassandra.io.IVersionedSerializer;
 import org.apache.cassandra.io.compress.CompressionMetadata;
 import org.apache.cassandra.io.compress.CompressionMetadata.Chunk;
-import org.apache.cassandra.io.compress.CompressionMetadata.ChunkCursor;
 import org.apache.cassandra.io.sstable.format.SSTableReader;
 import org.apache.cassandra.io.util.DataInputPlus;
 import org.apache.cassandra.io.util.DataOutputPlus;
@@ -57,31 +57,10 @@ public abstract class CompressionInfo
         return chunks().length;
     }
 
-    ChunkCursor chunkCursor()
+    void writeChunks(DataOutputPlus out, int version) throws IOException
     {
-        Chunk[] array = chunks();
-        return new ChunkCursor()
-        {
-            private int index = -1;
-
-            @Override
-            public boolean advance()
-            {
-                return ++index < array.length;
-            }
-
-            @Override
-            public long offset()
-            {
-                return array[index].offset;
-            }
-
-            @Override
-            public int length()
-            {
-                return array[index].length;
-            }
-        };
+        for (Chunk chunk : chunks())
+            Chunk.serializer.serialize(chunk, out, version);
     }
 
     /**
@@ -110,16 +89,9 @@ public abstract class CompressionInfo
 
         CompressionInfo that = (CompressionInfo) o;
 
-        if (!Objects.equals(parameters(), that.parameters()) || chunkCount() != that.chunkCount())
-            return false;
-        ChunkCursor left = chunkCursor();
-        ChunkCursor right = that.chunkCursor();
-        while (left.advance())
-        {
-            if (!right.advance() || left.offset() != right.offset() || left.length() != right.length())
-                return false;
-        }
-        return !right.advance();
+        return Objects.equals(parameters(), that.parameters())
+               && chunkCount() == that.chunkCount()
+               && Arrays.equals(chunks(), that.chunks());
     }
 
     @Override
@@ -165,11 +137,8 @@ public abstract class CompressionInfo
             @Override
             public Chunk[] chunks()
             {
-                Chunk[] result = new Chunk[chunkCount()];
-                ChunkCursor cursor = chunkCursor();
-                for (int i = 0; cursor.advance(); i++)
-                    result[i] = new Chunk(cursor.offset(), cursor.length());
-                return result;
+                // Explicit array access only. Neither writer needs to materialize or cache these chunks.
+                return metadata.getChunksForSections(sections);
             }
 
             @Override
@@ -179,9 +148,9 @@ public abstract class CompressionInfo
             }
 
             @Override
-            ChunkCursor chunkCursor()
+            void writeChunks(DataOutputPlus out, int version) throws IOException
             {
-                return metadata.chunksForSections(sections);
+                metadata.writeChunksForSections(sections, out, version);
             }
 
             @Override
@@ -200,12 +169,12 @@ public abstract class CompressionInfo
 
     IncomingCompressionInfo forInput()
     {
-        int[] lengths = new int[chunkCount()];
+        Chunk[] chunks = chunks();
+        int[] lengths = new int[chunks.length];
         long size = 0;
-        ChunkCursor cursor = chunkCursor();
-        for (int i = 0; cursor.advance(); i++)
+        for (int i = 0; i < chunks.length; i++)
         {
-            lengths[i] = cursor.length();
+            lengths[i] = chunks[i].length;
             size += (long) lengths[i] + Integer.BYTES;
         }
         return new IncomingCompressionInfo(lengths, parameters(), size);
@@ -222,12 +191,7 @@ public abstract class CompressionInfo
             }
 
             out.writeInt(info.chunkCount());
-            ChunkCursor chunks = info.chunkCursor();
-            while (chunks.advance())
-            {
-                out.writeLong(chunks.offset());
-                out.writeInt(chunks.length());
-            }
+            info.writeChunks(out, version);
             // compression params
             CompressionParams.serializer.serialize(info.parameters(), out, version);
         }
@@ -253,7 +217,7 @@ public abstract class CompressionInfo
             if (info == null)
                 return TypeSizes.sizeof(-1);
 
-            return TypeSizes.INT_SIZE + (long) info.chunkCount() * (TypeSizes.LONG_SIZE + TypeSizes.INT_SIZE)
+            return TypeSizes.INT_SIZE + (long) info.chunkCount() * Chunk.SERIALIZED_SIZE
                    + CompressionParams.serializer.serializedSize(info.parameters(), version);
         }
     }

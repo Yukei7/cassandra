@@ -66,22 +66,29 @@ public class CassandraIncomingFile implements IncomingStream
     @Override
     public synchronized void read(DataInputPlus in, int version) throws Throwable
     {
-        CassandraStreamHeader.Incoming streamHeader = CassandraStreamHeaderSerializer.deserializeIncoming(in, version);
-        logger.debug("Incoming stream entireSSTable={} components={}", streamHeader.isEntireSSTable, streamHeader.componentManifest);
-        session.countStreamedIn(streamHeader.isEntireSSTable);
-
+        CassandraStreamHeader.Incoming incoming = CassandraStreamHeaderSerializer.deserializeIncoming(in, version);
         IStreamReader reader;
-        if (streamHeader.isEntireSSTable)
+        if (incoming.compression != null)
         {
-            reader = new CassandraEntireSSTableStreamReader(header, streamHeader, session);
-            numFiles = streamHeader.componentManifest.components().size();
+            logger.debug("Incoming stream entireSSTable=false components=null");
+            session.countStreamedIn(false);
+            reader = incoming.compressedReader(header, session);
+            size = incoming.compression.totalSize;
         }
-        else if (streamHeader.compression != null)
-            reader = new CassandraCompressedStreamReader(header, streamHeader, session);
         else
-            reader = new CassandraStreamReader(header, streamHeader, session);
-
-        size = streamHeader.calculateSize();
+        {
+            CassandraStreamHeader fileHeader = incoming.fileHeader();
+            logger.debug("Incoming stream entireSSTable={} components={}", fileHeader.isEntireSSTable, fileHeader.componentManifest);
+            session.countStreamedIn(fileHeader.isEntireSSTable);
+            if (fileHeader.isEntireSSTable)
+            {
+                reader = new CassandraEntireSSTableStreamReader(header, fileHeader, session);
+                numFiles = fileHeader.componentManifest.components().size();
+            }
+            else
+                reader = new CassandraStreamReader(header, fileHeader, session);
+            size = fileHeader.size();
+        }
         sstable = reader.read(in);
     }
 

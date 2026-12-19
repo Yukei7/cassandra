@@ -54,11 +54,17 @@ import org.apache.cassandra.schema.KeyspaceParams;
 import org.apache.cassandra.schema.TableMetadata;
 import org.apache.cassandra.serializers.SerializationUtils;
 import org.apache.cassandra.streaming.StreamOperation;
+import org.apache.cassandra.streaming.StreamSession;
+import org.apache.cassandra.streaming.messages.StreamMessageHeader;
 import org.apache.cassandra.utils.ByteBufferUtil;
+import org.apache.cassandra.utils.concurrent.Ref;
 
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertTrue;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.verify;
@@ -99,14 +105,22 @@ public class CassandraStreamHeaderTest
     }
 
     @Test
-    public void entireCompressedFileOmitsChunkHeader()
+    public void zeroCopyStreamingHeaderDoesNotRequestCompressionMetadata()
     {
-        CassandraStreamHeader header = CassandraOutgoingFile.makeHeader(sstable, StreamOperation.BOOTSTRAP,
-                Collections.singletonList(new SSTableReader.PartitionPositionBounds(0, sstable.uncompressedLength())),
-                sstable.estimatedKeys(), true, ComponentManifest.create(sstable.descriptor));
-        assertNull(header.compressionInfo);
-        assertEquals(header.componentManifest.totalSize(), header.size());
-        SerializationUtils.assertSerializationCycle(header, CassandraStreamHeader.serializer);
+        assertTrue(sstable.compression);
+        List<Range<Token>> ranges = Collections.singletonList(new Range<>(store.getPartitioner().getMinimumToken(), sstable.last.getToken()));
+        SSTableReader reader = spy(sstable);
+        CassandraOutgoingFile file = new CassandraOutgoingFile(StreamOperation.BOOTSTRAP, new Ref<>(reader, null),
+                                                               sstable.getPositionsForRanges(ranges), ranges, sstable.estimatedKeys());
+        try
+        {
+            assertTrue(file.computeShouldStreamEntireSSTables());
+            verify(reader, never()).getCompressionMetadata();
+        }
+        finally
+        {
+            file.finish();
+        }
     }
 
     @Test
@@ -216,14 +230,31 @@ public class CassandraStreamHeaderTest
                     try (DataInputBuffer in = new DataInputBuffer(out.buffer(), false))
                     {
                         CassandraStreamHeader.Incoming incoming = CassandraStreamHeaderSerializer.deserializeIncoming(in, version);
-                        assertEquals(full.isEntireSSTable, incoming.isEntireSSTable);
-                        // Legacy senders can supply chunk metadata even when the manifest governs the transfer.
                         assertEquals(compressed && !entire, incoming.compression != null);
-                        assertEquals(full.tableId, incoming.tableId);
-                        assertEquals(full.sections, incoming.sections);
-                        assertEquals(full.firstKey, incoming.firstKey);
-                        assertEquals(full.componentManifest, incoming.componentManifest);
-                        assertEquals(full.size(), incoming.calculateSize());
+                        if (compressed && !entire)
+                        {
+                            StreamMessageHeader message = new StreamMessageHeader(full.tableId, null, null, false, 0, 0, 0L, null);
+                            CassandraCompressedStreamReader reader = incoming.compressedReader(message, mock(StreamSession.class));
+                            assertEquals(full.sections, reader.sections);
+                            assertEquals(full.size(), reader.totalSize());
+                            assertEquals(full.version, reader.inputVersion);
+                            assertEquals(full.format, reader.format);
+                            assertEquals(full.serializationHeader, reader.header);
+                            assertEquals(full.estimatedKeys, reader.estimatedKeys);
+                            assertEquals(full.sstableLevel, reader.sstableLevel);
+                            assertThatThrownBy(incoming::fileHeader).isInstanceOf(IllegalStateException.class);
+                        }
+                        else
+                        {
+                            CassandraStreamHeader decoded = incoming.fileHeader();
+                            assertEquals(full.isEntireSSTable, decoded.isEntireSSTable);
+                            assertEquals(full.tableId, decoded.tableId);
+                            assertEquals(full.sections, decoded.sections);
+                            assertEquals(full.firstKey, decoded.firstKey);
+                            assertEquals(full.componentManifest, decoded.componentManifest);
+                            assertEquals(full.size(), decoded.size());
+                            assertNull(decoded.compressionInfo);
+                        }
                         assertEquals(0x12345678, in.readInt());
                     }
                 }

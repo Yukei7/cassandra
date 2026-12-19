@@ -51,11 +51,13 @@ public class CassandraCompressedStreamReader extends CassandraStreamReader
         this.inputCompression = compressionInfo.forInput();
     }
 
-    CassandraCompressedStreamReader(StreamMessageHeader header, CassandraStreamHeader.Incoming streamHeader, StreamSession session)
+    CassandraCompressedStreamReader(StreamMessageHeader header, CassandraStreamHeader.Builder fields,
+                                    StreamSession session, IncomingCompressionInfo inputCompression)
     {
-        super(header, streamHeader, session);
+        super(header, session, fields.estimatedKeys, fields.sections, fields.version,
+              fields.format, fields.sstableLevel, fields.serializationHeader);
         this.compressionInfo = null; // incoming file headers never retain source offsets
-        this.inputCompression = streamHeader.compression;
+        this.inputCompression = inputCompression;
     }
 
     /**

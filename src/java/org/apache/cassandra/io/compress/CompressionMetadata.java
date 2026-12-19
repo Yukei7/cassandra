@@ -337,51 +337,20 @@ public class CompressionMetadata
         return Math.toIntExact(count);
     }
 
-    /** Reads chunks from the off-heap offsets for sections in ascending file order. The metadata must stay open. */
-    public ChunkCursor chunksForSections(Collection<SSTableReader.PartitionPositionBounds> sections)
+    /** Write the selected chunk records in file order directly from the off-heap offsets. */
+    public void writeChunksForSections(Collection<SSTableReader.PartitionPositionBounds> sections, DataOutputPlus out, int version) throws IOException
     {
-        return new ChunkCursor()
+        CompressedRanges ranges = compressedRangesForSections(sections);
+        while (ranges.advance())
         {
-            private final CompressedRanges ranges = compressedRangesForSections(sections);
-            private long index;
-            private long offset;
-            private long nextOffset;
-
-            @Override
-            public boolean advance()
+            long offset = ranges.start();
+            for (long i = ranges.startIndex; i < ranges.endIndex; i++)
             {
-                if (index == ranges.endIndex)
-                {
-                    if (!ranges.advance())
-                        return false;
-                    index = ranges.startIndex;
-                    nextOffset = chunkOffset(index);
-                }
-                offset = nextOffset;
-                nextOffset = chunkOffset(++index);
-                return true;
+                long next = chunkOffset(i + 1);
+                ChunkSerializer.write(offset, (int) (next - offset - Integer.BYTES), out, version);
+                offset = next;
             }
-
-            @Override
-            public long offset()
-            {
-                return offset;
-            }
-
-            @Override
-            public int length()
-            {
-                return (int) (nextOffset - offset - Integer.BYTES);
-            }
-        };
-    }
-
-    /** Forward-only cursor; offset and length (excluding the checksum) are valid after a successful advance. */
-    public interface ChunkCursor
-    {
-        boolean advance();
-        long offset();
-        int length();
+        }
     }
 
     /**
@@ -395,6 +364,8 @@ public class CompressionMetadata
 
         for (SSTableReader.PartitionPositionBounds section : sections)
         {
+            if (section.lowerPosition == section.upperPosition)
+                continue;
             int startIndex = (int) (section.lowerPosition / parameters.chunkLength());
 
             int endIndex = (int) (section.upperPosition / parameters.chunkLength());
@@ -582,6 +553,7 @@ public class CompressionMetadata
      */
     public static class Chunk
     {
+        public static final int SERIALIZED_SIZE = TypeSizes.LONG_SIZE + TypeSizes.INT_SIZE;
         public static final IVersionedSerializer<Chunk> serializer = new ChunkSerializer();
 
         public final long offset;
@@ -621,8 +593,14 @@ public class CompressionMetadata
     {
         public void serialize(Chunk chunk, DataOutputPlus out, int version) throws IOException
         {
-            out.writeLong(chunk.offset);
-            out.writeInt(chunk.length);
+            write(chunk.offset, chunk.length, out, version);
+        }
+
+        static void write(long offset, int length, DataOutputPlus out, int version) throws IOException
+        {
+            assert length > 0;
+            out.writeLong(offset);
+            out.writeInt(length);
         }
 
         public Chunk deserialize(DataInputPlus in, int version) throws IOException
@@ -632,9 +610,7 @@ public class CompressionMetadata
 
         public long serializedSize(Chunk chunk, int version)
         {
-            long size = TypeSizes.sizeof(chunk.offset);
-            size += TypeSizes.sizeof(chunk.length);
-            return size;
+            return Chunk.SERIALIZED_SIZE;
         }
     }
 }
